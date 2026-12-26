@@ -462,15 +462,16 @@ function finalePanel() {
   const n = state.selected.size;
   return `<div class="finale-panel">
     <h3>Share your Wrapped</h3>
-    <p class="fin-sub">Tap thumbnails to pick the slides. Share sends the picked slides together as image files, in deck order, to the app you choose: Facebook or any similar target gets the images themselves, never a link. Save does the same job as files on this device, to attach from the app's own Photo/Video picker. The video goes out the same way, as the video file itself.</p>
+    <p class="fin-sub">Tap thumbnails to pick the slides. Share sends the picked slides together as image files, in deck order, to the app you choose: Facebook or any similar target gets the images themselves, never a link. Save slides as ZIP packs the picked slides into one zip file on this device. The video goes out the same way, as the video file itself.</p>
     <div class="thumb-grid" role="group" aria-label="Slides to share together">${thumbs}</div>
     <div class="fin-btn-row">
       <button class="fin-btn" type="button" id="shareBtn" ${state.busy || n === 0 ? "disabled" : ""} style="background:${accent};color:var(--on-accent)">${icon("share", 16)} ${state.busy === "share" ? "Preparing images…" : `Share ${n} slide${n === 1 ? "" : "s"} together`}</button>
-      <button class="fin-btn secondary" type="button" id="saveBtn" ${state.busy || n === 0 ? "disabled" : ""}>${icon("download", 16)} ${state.busy === "save" ? "Saving…" : "Save images"}</button>
+      <button class="fin-btn secondary" type="button" id="saveBtn" ${state.busy || n === 0 ? "disabled" : ""}>${icon("download", 16)} ${state.busy === "zip" ? "Building ZIP…" : "Save slides as ZIP"}</button>
     </div>
     <div class="fin-btn-row">
       <button class="fin-btn secondary" type="button" id="videoBtn" ${state.busy ? "disabled" : ""}>${icon("video", 16)} ${state.busy === "video" ? "Recording…" : "Share animated video"}</button>
     </div>
+    <button class="fin-text-btn" type="button" id="savePngBtn" ${state.busy || n === 0 ? "disabled" : ""}>${state.busy === "save" ? "Saving…" : "or save the PNGs one by one"}</button>
   </div>`;
 }
 function wireFinale() {
@@ -480,7 +481,8 @@ function wireFinale() {
     renderDeck();
   }));
   document.getElementById("shareBtn").addEventListener("click", shareSelectedImages);
-  document.getElementById("saveBtn").addEventListener("click", saveSelectedImages);
+  document.getElementById("saveBtn").addEventListener("click", saveSlidesZip);
+  document.getElementById("savePngBtn").addEventListener("click", saveSelectedImages);
   document.getElementById("videoBtn").addEventListener("click", shareAnimatedVideo);
 }
 
@@ -506,13 +508,18 @@ async function loadShareImage(url) {
     return img;
   } catch { return null; }
 }
-/** Draws one slide onto a fresh 1080x1350 canvas (the share image format). */
-async function renderSlideCanvas(slide) {
-  const W = 1080, H = 1350;
-  const canvas = document.createElement("canvas");
-  canvas.width = W; canvas.height = H;
-  const g = canvas.getContext("2d");
-  if (!g) return null;
+const easeOutCubic = (t) => 1 - Math.pow(1 - Math.min(1, Math.max(0, t)), 3);
+const clamp01 = (t) => Math.min(1, Math.max(0, t));
+/** Paints one slide onto a 1080x1350 canvas context. Synchronous: the top
+   post image must be preloaded and passed in as anim.img.
+   anim = { p, time }: p is the slide's own progress 0..1 (entrance,
+   count-up, bar growth, tag stagger), time is a running clock in ms that
+   drives the drifting glow background. With p = 1 the frame is the final
+   state, which is what the static share PNGs use. */
+function paintSlide(g, slide, W, H, anim) {
+  const p = anim && anim.p !== undefined ? anim.p : 1;
+  const time = anim && anim.time ? anim.time : 0;
+  const img = anim ? anim.img : null;
   const accentHex = accountData().accent;
   g.fillStyle = "#121016"; g.fillRect(0, 0, W, H);
   const glow = (x, y, r, alpha) => {
@@ -520,22 +527,36 @@ async function renderSlideCanvas(slide) {
     grad.addColorStop(0, accentHex); grad.addColorStop(1, "rgba(18,16,22,0)");
     g.save(); g.globalAlpha = alpha; g.fillStyle = grad; g.fillRect(0, 0, W, H); g.restore();
   };
-  glow(140, 180, 620, 0.55); glow(980, 1180, 700, 0.4);
+  // Animated background: the two glows drift and breathe with the clock.
+  const driftX = Math.sin(time / 2600) * 90, driftY = Math.cos(time / 3100) * 70;
+  const breathe = 0.5 + 0.08 * Math.sin(time / 1700);
+  glow(140 + driftX, 180 + driftY, 620, breathe);
+  glow(980 - driftX, 1180 - driftY, 700, 0.36 + 0.07 * Math.cos(time / 2100));
+  // A slow light sweep crosses the frame while the slide plays.
+  const sweepX = ((time % 7000) / 7000) * (W + 700) - 350;
+  const sweep = g.createLinearGradient(sweepX - 260, 0, sweepX + 260, H * 0.4);
+  sweep.addColorStop(0, "rgba(255,255,255,0)");
+  sweep.addColorStop(0.5, "rgba(255,255,255,0.05)");
+  sweep.addColorStop(1, "rgba(255,255,255,0)");
+  g.fillStyle = sweep; g.fillRect(0, 0, W, H);
   const pad = 90;
+  // Content eases in: fade plus a small rise, driven by p.
+  const enter = easeOutCubic(p * 2.2);
+  g.save();
+  g.globalAlpha = enter;
+  g.translate(0, (1 - enter) * 36);
   g.fillStyle = accentHex;
   g.font = "700 40px Archivo, system-ui, sans-serif";
   g.fillText(slide.kicker.toUpperCase(), pad, 190);
   let y = 430;
-  if (slide.post && slide.post.media_url) {
-    const img = await loadShareImage(slide.post.media_url);
-    if (img) {
-      const size = 560, x = (W - size) / 2;
-      g.save(); g.beginPath(); g.roundRect(x, 250, size, size, 36); g.clip();
-      const scale = Math.max(size / img.width, size / img.height);
-      const dw = img.width * scale, dh = img.height * scale;
-      g.drawImage(img, x + (size - dw) / 2, 250 + (size - dh) / 2, dw, dh);
-      g.restore(); y = 920;
-    }
+  if (slide.post && slide.post.media_url && img) {
+    const size = 560, x = (W - size) / 2;
+    const zoom = 1 + 0.1 * easeOutCubic(p); // Ken Burns style slow zoom
+    g.save(); g.beginPath(); g.roundRect(x, 250, size, size, 36); g.clip();
+    const scale = Math.max(size / img.width, size / img.height) * zoom;
+    const dw = img.width * scale, dh = img.height * scale;
+    g.drawImage(img, x + (size - dw) / 2, 250 + (size - dh) / 2, dw, dh);
+    g.restore(); y = 920;
   }
   if (slide.monthly && slide.monthly.length > 0) {
     const max = Math.max(1, ...slide.monthly.map((mm) => mm.count));
@@ -544,16 +565,19 @@ async function renderSlideCanvas(slide) {
     const barW = Math.min(64, slot * 0.62);
     const base = 800;
     slide.monthly.forEach((mm, i) => {
-      const h = Math.max(8, (mm.count / max) * 300);
-      g.fillStyle = accentHex; g.globalAlpha = 0.45 + 0.55 * (mm.count / max);
+      const grow = easeOutCubic(p * 1.7 - i * 0.045);
+      const h = Math.max(8, (mm.count / max) * 300) * grow;
+      if (h <= 0) return;
+      g.fillStyle = accentHex; g.globalAlpha = enter * (0.45 + 0.55 * (mm.count / max));
       g.beginPath(); g.roundRect(pad + i * slot + (slot - barW) / 2, base - h, barW, h, 10); g.fill();
-      g.globalAlpha = 1;
+      g.globalAlpha = enter;
     });
     y = base + 110;
   }
   g.fillStyle = "#f4f1ea";
   if (slide.value !== undefined) {
-    const text = fmt(slide.value) + (slide.valueSuffix || "");
+    const shown = Math.round(slide.value * easeOutCubic(p * 1.5)); // count-up
+    const text = fmt(shown) + (slide.valueSuffix || "");
     let size = 250;
     g.font = `900 ${size}px Archivo, system-ui, sans-serif`;
     if (g.measureText(text).width > W - pad * 2) { size = 170; g.font = `900 ${size}px Archivo, system-ui, sans-serif`; }
@@ -565,32 +589,49 @@ async function renderSlideCanvas(slide) {
     y += 20;
   }
   if (slide.label) {
+    g.save(); g.globalAlpha = enter * clamp01(p * 2.5 - 0.5);
     g.font = "600 52px Archivo, system-ui, sans-serif"; g.fillStyle = "#f4f1ea";
     const labelLines = wrapText(g, slide.label, W - pad * 2).slice(0, 3);
     for (const line of labelLines) { g.fillText(line, pad, y); y += 68; }
+    g.restore();
   }
   if (slide.tags) {
     let ty = y + 30;
-    for (const t of slide.tags.slice(0, 6)) {
+    slide.tags.slice(0, 6).forEach((t, i) => {
+      g.save(); g.globalAlpha = enter * clamp01(p * 2.2 - i * 0.22);
       g.font = "700 54px Archivo, system-ui, sans-serif"; g.fillStyle = accentHex;
       g.fillText(`#${t[0]}`, pad, ty);
       const w = g.measureText(`#${t[0]}`).width;
       g.fillStyle = "#9a93a3"; g.font = "600 44px Archivo, system-ui, sans-serif";
       g.fillText(`  ${fmt(t[1])}`, pad + w, ty);
+      g.restore();
       ty += 84;
-    }
+    });
     y = ty;
   }
   if (slide.sub) {
+    g.save(); g.globalAlpha = enter * clamp01(p * 2.5 - 0.9);
     g.fillStyle = "#9a93a3"; g.font = "500 42px Archivo, system-ui, sans-serif";
     const subLines = wrapText(g, slide.sub, W - pad * 2).slice(0, 2);
     let sy = Math.max(y + 30, H - 260);
     for (const line of subLines) { g.fillText(line, pad, sy); sy += 56; }
+    g.restore();
   }
+  g.restore();
   g.fillStyle = "#f4f1ea"; g.font = "800 44px Archivo, system-ui, sans-serif";
   g.fillText(meta().handle, pad, H - 120);
   g.fillStyle = "#9a93a3"; g.font = "500 36px Archivo, system-ui, sans-serif";
   g.fillText(`Pixelfed Wrapped · ${periodLabel()}`, pad, H - 64);
+}
+/** Draws one slide onto a fresh 1080x1350 canvas (the share image format). */
+async function renderSlideCanvas(slide) {
+  const W = 1080, H = 1350;
+  const canvas = document.createElement("canvas");
+  canvas.width = W; canvas.height = H;
+  const g = canvas.getContext("2d");
+  if (!g) return null;
+  const img = slide.post && slide.post.media_url ? await loadShareImage(slide.post.media_url) : null;
+  paintSlide(g, slide, W, H, { p: 1, time: 0, img });
   return canvas;
 }
 function canvasToBlob(canvas) { return new Promise((resolve) => canvas.toBlob(resolve, "image/png")); }
@@ -602,8 +643,79 @@ function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
+/* ------------------------- zip writer (store only) ------------------------ */
+/* Minimal in-app ZIP builder: entries are stored uncompressed, so no
+   library is needed and it works fully offline. */
+const CRC_TABLE = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  return table;
+})();
+function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function dosDateTime(d) {
+  const time = (d.getHours() << 11) | (d.getMinutes() << 5) | Math.floor(d.getSeconds() / 2);
+  const date = (((d.getFullYear() - 1980) & 0x7f) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+  return { time, date };
+}
+async function buildZipBlob(entries) {
+  // entries: [{ name, blob }] in archive order
+  const encoder = new TextEncoder();
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  const now = dosDateTime(new Date());
+  for (const entry of entries) {
+    const nameBytes = encoder.encode(entry.name);
+    const data = new Uint8Array(await entry.blob.arrayBuffer());
+    const crc = crc32(data);
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true);            // version needed
+    local.setUint16(6, 0x0800, true);        // UTF-8 filename flag
+    local.setUint16(8, 0, true);             // method: store
+    local.setUint16(10, now.time, true);
+    local.setUint16(12, now.date, true);
+    local.setUint32(14, crc, true);
+    local.setUint32(18, data.length, true);  // compressed size
+    local.setUint32(22, data.length, true);  // uncompressed size
+    local.setUint16(26, nameBytes.length, true);
+    local.setUint16(28, 0, true);            // extra field length
+    localParts.push(new Uint8Array(local.buffer), nameBytes, data);
+    const central = new DataView(new ArrayBuffer(46));
+    central.setUint32(0, 0x02014b50, true);
+    central.setUint16(4, 20, true);          // version made by
+    central.setUint16(6, 20, true);          // version needed
+    central.setUint16(8, 0x0800, true);
+    central.setUint16(10, 0, true);
+    central.setUint16(12, now.time, true);
+    central.setUint16(14, now.date, true);
+    central.setUint32(16, crc, true);
+    central.setUint32(20, data.length, true);
+    central.setUint32(24, data.length, true);
+    central.setUint16(28, nameBytes.length, true);
+    central.setUint32(42, offset, true);     // local header offset
+    centralParts.push(new Uint8Array(central.buffer), nameBytes);
+    offset += 30 + nameBytes.length + data.length;
+  }
+  const centralSize = centralParts.reduce((sum, part) => sum + part.length, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, entries.length, true);
+  end.setUint16(10, entries.length, true);
+  end.setUint32(12, centralSize, true);
+  end.setUint32(16, offset, true);
+  return new Blob([...localParts, ...centralParts, new Uint8Array(end.buffer)], { type: "application/zip" });
+}
+
 /* --------------------------------- sharing -------------------------------- */
-const SLIDE_MS = 5200; // hold per slide when recording the share video; the deck itself never advances on its own
 async function shareFiles(files) {
   const payload = { files };
   if (files.length > 0 && navigator.canShare && navigator.canShare(payload) && navigator.share) {
@@ -644,6 +756,25 @@ async function shareSelectedImages() {
     } else setBusy(null, "");
   }
 }
+async function saveSlidesZip() {
+  if (state.busy) return;
+  if (state.selected.size === 0) { state.shareNote = "Select at least one slide from the thumbnails to save."; renderDeck(); return; }
+  setBusy("zip", "");
+  try {
+    const files = await renderSelectedFiles();
+    if (files.length === 0) { setBusy(null, "Couldn't render the selected slides as images."); return; }
+    const zipBlob = await buildZipBlob(files.map((f) => ({ name: f.name, blob: f })));
+    const zipFile = new File([zipBlob], "pixelfed-wrapped-slides.zip", { type: "application/zip" });
+    const result = await shareFiles([zipFile]);
+    setBusy(null, result === "downloaded"
+      ? `Saved pixelfed-wrapped-slides.zip with ${files.length} slide image${files.length === 1 ? "" : "s"} inside, in deck order. Unzip it and attach the images from the app's own Photo/Video picker: the post is the images themselves, no link attached.`
+      : `Shared pixelfed-wrapped-slides.zip with ${files.length} slide image${files.length === 1 ? "" : "s"} inside, in deck order.`);
+  } catch (err) {
+    if (!(err instanceof DOMException && err.name === "AbortError")) {
+      setBusy(null, "Saving the ZIP didn't go through. Try again.");
+    } else setBusy(null, "");
+  }
+}
 async function saveSelectedImages() {
   if (state.busy) return;
   if (state.selected.size === 0) { state.shareNote = "Select at least one slide from the thumbnails to save."; renderDeck(); return; }
@@ -662,87 +793,238 @@ async function saveSelectedImages() {
 }
 
 /* ------------------------------ animated video ---------------------------- */
-/* Records the whole Wrapped as an animated video by drawing the live deck
-   element into a recording canvas frame by frame (SVG foreignObject), the
-   deck stepping through every slide while it records. Returns null when
-   the browser blocks that capture, so the UI can say so honestly. */
-async function drawDeckFrame(g, el, W, H) {
-  try {
-    const clone = el.cloneNode(true);
-    clone.setAttribute("xmlns", "http://www.w3.org/1999/xhtml");
-    clone.style.width = `${el.clientWidth}px`;
-    clone.style.height = `${el.clientHeight}px`;
-    clone.style.margin = "0";
-    let css = "";
-    for (const sheet of Array.from(document.styleSheets)) {
-      try { for (const rule of Array.from(sheet.cssRules)) css += `${rule.cssText}\n`; } catch { /* cross-origin sheets */ }
-    }
-    if (css) {
-      const styleEl = document.createElement("style");
-      styleEl.textContent = css;
-      clone.insertBefore(styleEl, clone.firstChild);
-    }
-    const html = new XMLSerializer().serializeToString(clone);
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${el.clientWidth} ${el.clientHeight}"><foreignObject width="100%" height="100%">${html}</foreignObject></svg>`;
-    const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml;charset=utf-8" }));
-    try {
-      const img = new Image();
-      await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; img.src = url; });
-      g.drawImage(img, 0, 0, W, H);
-      return true;
-    } finally { URL.revokeObjectURL(url); }
-  } catch { return false; }
+/* The whole Wrapped as an animated video: slides are painted onto an
+   offscreen canvas over time (paintSlide with a running clock: drifting
+   glow background, slides crossfading and easing in, Ken Burns zoom on
+   the top post photo, count-up numbers, growing month bars). The primary
+   path encodes those frames with ffmpeg.wasm into an MP4 (see below);
+   this captureStream + MediaRecorder recorder is the fallback. It
+   returns null only when the browser has no MediaRecorder or canvas
+   capture at all. */
+const VIDEO_SLIDE_MS = 3000; // per slide in the share video; the deck itself never advances on its own
+const VIDEO_TRANS_MS = 500;  // crossfade between slides in the video
+const VIDEO_FPS = 30;
+async function preloadVideoImages(slides) {
+  const images = new Map();
+  for (const slide of slides) {
+    if (slide.post && slide.post.media_url) images.set(slide.id, await loadShareImage(slide.post.media_url));
+  }
+  return images;
 }
-async function recordAnimatedDeck(slideCount, onProgress) {
-  const el = document.getElementById("deckStage");
-  if (!el || typeof MediaRecorder === "undefined") return null;
+/* Paints the video frame for a moment in time onto g, using fg as the
+   scratch canvas for the incoming slide during crossfades. Shared by the
+   ffmpeg frame exporter and the MediaRecorder fallback. */
+function paintVideoFrame(g, fg, slides, images, elapsedMs, segMs, crossfade) {
+  const W = 1080, H = 1350;
+  const totalMs = slides.length * segMs;
+  const segFloat = Math.min(Math.max(elapsedMs, 0) / segMs, slides.length - 0.0001);
+  const seg = Math.floor(segFloat);
+  const segP = segFloat - seg;
+  const slide = slides[seg];
+  paintSlide(fg, slide, W, H, { p: segP, time: elapsedMs, img: images.get(slide.id) || null });
+  if (crossfade && seg > 0 && segP * segMs < VIDEO_TRANS_MS) {
+    // Crossfade: previous slide's final frame underneath, this one fading in.
+    const prev = slides[seg - 1];
+    paintSlide(g, prev, W, H, { p: 1, time: elapsedMs, img: images.get(prev.id) || null });
+    g.save();
+    g.globalAlpha = easeOutCubic((segP * segMs) / VIDEO_TRANS_MS);
+    g.drawImage(fg.canvas, 0, 0);
+    g.restore();
+  } else {
+    g.drawImage(fg.canvas, 0, 0);
+  }
+  // Overall progress bar advancing across the whole video.
+  g.fillStyle = "rgba(244,241,234,0.25)";
+  g.fillRect(0, H - 14, W, 14);
+  g.fillStyle = accountData().accent;
+  g.fillRect(0, H - 14, W * Math.min(1, elapsedMs / totalMs), 14);
+}
+async function recordAnimatedDeck(slides, onProgress) {
+  if (typeof MediaRecorder === "undefined") return null;
   const W = 1080, H = 1350;
   const stage = document.createElement("canvas");
   stage.width = W; stage.height = H;
   const g = stage.getContext("2d");
-  if (!g) return null;
-  const probeOk = await drawDeckFrame(g, el, W, H);
-  if (!probeOk) return null;
-  if (typeof stage.captureStream !== "function") return null;
-  const stream = stage.captureStream(30);
-  const mimeType = ["video/mp4", "video/webm;codecs=vp9", "video/webm"].find((t) => MediaRecorder.isTypeSupported(t));
+  if (!g || typeof stage.captureStream !== "function") return null;
+  const frame = document.createElement("canvas");
+  frame.width = W; frame.height = H;
+  const fg = frame.getContext("2d");
+  if (!fg) return null;
+  // WebM first: some Chromium builds claim MP4 support but record VP9
+  // into an MP4 container with a broken timeline.
+  const mimeType = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm", "video/mp4"]
+    .find((t) => { try { return MediaRecorder.isTypeSupported(t); } catch { return false; } });
   if (!mimeType) return null;
+  // Preload the top post photos once; frames are painted synchronously.
+  const images = await preloadVideoImages(slides);
+  const stream = stage.captureStream(VIDEO_FPS);
   const chunks = [];
-  const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 5000000 });
+  const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 6000000 });
   recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
   const stopped = new Promise((resolve) => { recorder.onstop = resolve; });
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const segMs = reduced ? 1200 : VIDEO_SLIDE_MS;
+  const totalMs = slides.length * segMs;
+  const drawFrame = (now) => {
+    paintVideoFrame(g, fg, slides, images, now - startTime, segMs, !reduced);
+  };
+  let startTime = performance.now();
+  let rafId = 0;
+  const loop = (now) => {
+    drawFrame(now);
+    if (now - startTime < totalMs) rafId = requestAnimationFrame(loop);
+  };
+  // Paint the first frame before starting so the stream opens on content.
+  paintSlide(g, slides[0], W, H, { p: 0, time: 0, img: images.get(slides[0].id) || null });
   recorder.start(250);
-  let failures = 0;
-  for (let i = 0; i < slideCount; i++) {
-    state.direction = 1; state.slideIndex = i; renderDeck();
-    await sleep(220);
-    const end = Date.now() + SLIDE_MS;
-    while (Date.now() < end) {
-      const node = document.getElementById("deckStage");
-      if (node) {
-        const ok = await drawDeckFrame(g, node, W, H);
-        if (!ok) { failures += 1; if (failures > 12) { recorder.stop(); await stopped; return null; } }
-      }
-      await sleep(100);
-    }
-    onProgress(i + 1, slideCount);
-  }
+  startTime = performance.now();
+  rafId = requestAnimationFrame(loop);
+  let lastSeg = -1;
+  const progressTimer = setInterval(() => {
+    const seg = Math.min(slides.length, Math.floor((performance.now() - startTime) / segMs) + 1);
+    if (seg !== lastSeg) { lastSeg = seg; onProgress(seg, slides.length); }
+  }, 300);
+  await sleep(totalMs + 120);
+  cancelAnimationFrame(rafId);
+  clearInterval(progressTimer);
+  drawFrame(performance.now()); // settle on the finale's final frame
   recorder.stop();
   await stopped;
   if (chunks.length === 0) return null;
   return new Blob(chunks, { type: mimeType });
 }
+/* --------------------- ffmpeg.wasm MP4 encoding -------------------------- */
+/* Primary video path: the deck's animated frames are painted on a canvas
+   (same paintVideoFrame as the recorder fallback), exported as JPEG
+   frames, and encoded with ffmpeg.wasm into a real MP4 (H.264, yuv420p,
+   faststart) that Facebook and other targets accept. The single-thread
+   @ffmpeg/core build is used, so no SharedArrayBuffer and no COOP/COEP
+   headers are needed (works on GitHub Pages). All packages are pinned;
+   the core is downloaded once on first use and then served from the
+   service worker cache for later offline use. Any failure here falls
+   back to the captureStream + MediaRecorder path. */
+const FFMPEG_PINS = {
+  ffmpegEsm: "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js",
+  coreBase: "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm",
+};
+const VIDEO_FPS_OUT = 24;
+let ffmpegPromise = null;
+/* Same job as @ffmpeg/util's toBlobURL, kept local to avoid another
+   package: the core is fetched and handed to the worker as a blob URL. */
+async function toBlobURL(url, mimeType) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`download failed (${resp.status}): ${url}`);
+  const blob = await resp.blob();
+  return URL.createObjectURL(new Blob([blob], { type: mimeType }));
+}
+function getFFmpeg(onNote) {
+  if (!ffmpegPromise) {
+    ffmpegPromise = (async () => {
+      onNote("Downloading the video encoder, one time only (about 31 MB)… later runs use the cached copy.");
+      // The FFmpeg class loads as an ES module from the pinned CDN. Its
+      // class worker cannot be constructed cross-origin, so the worker
+      // files of the same pinned package are vendored into this app
+      // (ffmpeg-worker/, @ffmpeg/ffmpeg 0.12.15, MIT) and served
+      // same-origin; the worker module's own relative imports resolve
+      // against that folder.
+      const mod = await import(/* @vite-ignore */ FFMPEG_PINS.ffmpegEsm);
+      const FFmpegCtor = mod && mod.FFmpeg;
+      if (!FFmpegCtor) throw new Error("ffmpeg.wasm did not initialise");
+      const ffmpeg = new FFmpegCtor();
+      ffmpeg.on("log", () => { /* keep the console clean */ });
+      await ffmpeg.load({
+        classWorkerURL: new URL("ffmpeg-worker/worker.js", window.location.href).href,
+        coreURL: await toBlobURL(`${FFMPEG_PINS.coreBase}/ffmpeg-core.js`, "text/javascript"),
+        wasmURL: await toBlobURL(`${FFMPEG_PINS.coreBase}/ffmpeg-core.wasm`, "application/wasm"),
+      });
+      return ffmpeg;
+    })().catch((err) => { ffmpegPromise = null; throw err; });
+  }
+  return ffmpegPromise;
+}
+async function encodeDeckVideoMP4(slides, onNote) {
+  const ffmpeg = await getFFmpeg(onNote);
+  const W = 1080, H = 1350;
+  const stage = document.createElement("canvas");
+  stage.width = W; stage.height = H;
+  const g = stage.getContext("2d");
+  const frame = document.createElement("canvas");
+  frame.width = W; frame.height = H;
+  const fg = frame.getContext("2d");
+  if (!g || !fg) throw new Error("no 2d canvas context");
+  const images = await preloadVideoImages(slides);
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const segMs = reduced ? 1200 : VIDEO_SLIDE_MS;
+  const framesPerSlide = Math.max(1, Math.round((segMs / 1000) * VIDEO_FPS_OUT));
+  const totalFrames = framesPerSlide * slides.length;
+  const frameName = (f) => `frame_${String(f).padStart(4, "0")}.jpg`;
+  onNote(`Rendering the animated frames… 0 of ${totalFrames}`);
+  for (let f = 0; f < totalFrames; f++) {
+    paintVideoFrame(g, fg, slides, images, (f / VIDEO_FPS_OUT) * 1000, segMs, !reduced);
+    const blob = await new Promise((resolve) => stage.toBlob(resolve, "image/jpeg", 0.88));
+    if (!blob) throw new Error("a video frame could not be rendered");
+    await ffmpeg.writeFile(frameName(f), new Uint8Array(await blob.arrayBuffer()));
+    if (f % 24 === 0 || f === totalFrames - 1) {
+      onNote(`Rendering the animated frames… ${f + 1} of ${totalFrames}`);
+      await sleep(0); // let the note repaint
+    }
+  }
+  onNote("Encoding the MP4…");
+  let lastPct = -1;
+  const onProgress = ({ progress }) => {
+    const pct = Math.round(progress * 100);
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100 && pct !== lastPct) {
+      lastPct = pct;
+      onNote(`Encoding the MP4… ${pct}%`);
+    }
+  };
+  ffmpeg.on("progress", onProgress);
+  let code;
+  try {
+    code = await ffmpeg.exec([
+      "-framerate", String(VIDEO_FPS_OUT),
+      "-i", "frame_%04d.jpg",
+      "-c:v", "libx264",
+      "-preset", "ultrafast",
+      "-crf", "23",
+      "-pix_fmt", "yuv420p",
+      "-r", String(VIDEO_FPS_OUT),
+      "-movflags", "+faststart",
+      "wrapped.mp4",
+    ]);
+  } finally {
+    try { ffmpeg.off("progress", onProgress); } catch { /* older wrapper */ }
+  }
+  if (code !== 0) throw new Error(`ffmpeg exited with code ${code}`);
+  const data = await ffmpeg.readFile("wrapped.mp4");
+  for (let f = 0; f < totalFrames; f++) { try { await ffmpeg.deleteFile(frameName(f)); } catch { /* already gone */ } }
+  try { await ffmpeg.deleteFile("wrapped.mp4"); } catch { /* already gone */ }
+  const blob = new Blob([data], { type: "video/mp4" });
+  if (!blob.size) throw new Error("ffmpeg produced an empty file");
+  return blob;
+}
+
 async function shareAnimatedVideo() {
   if (state.busy) return;
-  setBusy("video", "Recording the animated deck… it plays through every slide, keep this screen open.");
+  setBusy("video", "Preparing the animated video…");
+  const note = (text) => {
+    state.shareNote = text;
+    const noteEl = document.querySelector(".share-note");
+    if (noteEl) noteEl.textContent = text;
+  };
   try {
-    const blob = await recordAnimatedDeck(slidesCache.length, (done, total) => {
-      state.shareNote = `Recording the animated deck… slide ${done} of ${total}`;
-      const noteEl = document.querySelector(".share-note");
-      if (noteEl) noteEl.textContent = state.shareNote;
-    });
+    let blob = null;
+    try {
+      blob = await encodeDeckVideoMP4(slidesCache, note);
+    } catch { blob = null; }
     if (!blob) {
-      setBusy(null, "Animated video isn't available in this browser: the deck's animations can't be captured here. Share the selected slides as images instead.");
+      note("The MP4 encoder didn't work here, so the browser's own recorder is making the video instead…");
+      try {
+        blob = await recordAnimatedDeck(slidesCache, (done, total) => note(`Recording the animated video… slide ${done} of ${total}`));
+      } catch { blob = null; }
+    }
+    if (!blob) {
+      setBusy(null, "The animated video couldn't be made in this browser. The slides still share fine: use Share slides together, or Save slides as ZIP and attach the images from the app's own Photo/Video picker.");
       return;
     }
     const ext = blob.type.includes("mp4") ? "mp4" : "webm";
