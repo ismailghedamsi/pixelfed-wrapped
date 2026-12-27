@@ -7,7 +7,7 @@
    paths, the service worker registration) and into the page-load
    version guard at the bottom of this file. Bump it, and the service
    worker's APP_VERSION, on every deploy. */
-const BUILD_VERSION = "8";
+const BUILD_VERSION = "9";
 
 const DATA = window.WRAPPED_DATA;
 const ACCOUNTS = {
@@ -566,6 +566,35 @@ async function loadShareImage(url) {
     return img;
   } catch { return null; }
 }
+/* The small floating motif icons (paw prints, discs, leaves, feathers and
+   the rest of each deck's set) are DOM SVGs on screen. For canvas exports
+   they are rasterised once per name and colour into images and drawn by
+   paintSlide, so the exported images and video keep them too. */
+const iconImgCache = new Map();
+function iconImage(name, color) {
+  const key = name + "|" + color;
+  if (iconImgCache.has(key)) return iconImgCache.get(key);
+  const paths = (P[name] || "").split("currentColor").join(color);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
+  const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+  const img = new Image();
+  const promise = new Promise((resolve) => { img.onload = () => resolve(img); img.onerror = () => resolve(null); img.src = url; });
+  iconImgCache.set(key, promise);
+  return promise;
+}
+const floatIconMaps = new Map(); // "username|slideId" -> Map(name -> Image)
+async function preloadFloatIcons(slide) {
+  const key = state.username + "|" + slide.id;
+  if (floatIconMaps.has(key)) return floatIconMaps.get(key);
+  const set = (accountData().kind === "animals" ? FLOAT_ANIMALS : FLOAT_ALBUMS)[slide.id] || ["sparkles"];
+  const map = new Map();
+  await Promise.all([...new Set(set)].map(async (name) => {
+    const im = await iconImage(name, accountData().accent);
+    if (im) map.set(name, im);
+  }));
+  floatIconMaps.set(key, map);
+  return map;
+}
 const easeOutCubic = (t) => 1 - Math.pow(1 - Math.min(1, Math.max(0, t)), 3);
 const clamp01 = (t) => Math.min(1, Math.max(0, t));
 /** Paints one slide onto a 1080x1350 canvas context. Synchronous: the top
@@ -597,6 +626,37 @@ function paintSlide(g, slide, W, H, anim) {
   sweep.addColorStop(0.5, "rgba(255,255,255,0.05)");
   sweep.addColorStop(1, "rgba(255,255,255,0)");
   g.fillStyle = sweep; g.fillRect(0, 0, W, H);
+  // The deck's small floating motifs, drawn on canvas with the same sets,
+  // seeded layout and float-up motion as the on-screen slides, so the
+  // exported images and video keep them (paw prints in the animals deck,
+  // art, music and photography motifs in the album deck).
+  const floatMap = floatIconMaps.get(state.username + "|" + slide.id);
+  if (floatMap && floatMap.size) {
+    const set = (accountData().kind === "animals" ? FLOAT_ANIMALS : FLOAT_ALBUMS)[slide.id] || ["sparkles"];
+    let hash = 0; for (const ch of slide.id) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+    const fseed = hash % 997;
+    const tSec = (time || 0) / 1000;
+    for (let i = 0; i < 9; i++) {
+      const im = floatMap.get(set[i % set.length]);
+      if (!im) continue;
+      const size = (16 + seeded(fseed + 101, i) * 18) * (W / 390);
+      const x = ((5 + seeded(fseed + 83, i) * 88) / 100) * W;
+      const dur = 5 + seeded(fseed + 89, i) * 3.5;
+      const delay = seeded(fseed + 97, i) * 5;
+      const q = (((tSec + delay) % dur) + dur) % dur / dur;
+      const op = q < 0.14 ? (q / 0.14) * 0.85 : q < 0.82 ? 0.85 - ((q - 0.14) / 0.68) * 0.15 : 0.7 * (1 - (q - 0.82) / 0.18);
+      if (op <= 0.01) continue;
+      const yTop = H * 1.06 - size + (0.14 - 0.62 * q) * H;
+      const scaleF = 0.55 + 0.53 * q;
+      g.save();
+      g.globalAlpha = op * 0.9;
+      g.translate(x + size / 2, yTop + size / 2);
+      g.rotate(((-14 + 52 * q) * Math.PI) / 180);
+      g.scale(scaleF, scaleF);
+      g.drawImage(im, -size / 2, -size / 2, size, size);
+      g.restore();
+    }
+  }
   const pad = 90;
   // Content eases in: fade plus a small rise, driven by p.
   const enter = easeOutCubic(p * 2.2);
@@ -695,7 +755,8 @@ async function renderSlideCanvas(slide) {
   const g = canvas.getContext("2d");
   if (!g) return null;
   const img = slide.post && slide.post.media_url ? await loadShareImage(slide.post.media_url) : null;
-  paintSlide(g, slide, W, H, { p: 1, time: 0, img });
+  await preloadFloatIcons(slide);
+  paintSlide(g, slide, W, H, { p: 1, time: 3000, img });
   return canvas;
 }
 function canvasToBlob(canvas) { return new Promise((resolve) => canvas.toBlob(resolve, "image/png")); }
@@ -1022,6 +1083,7 @@ async function preloadVideoImages(slides) {
   const images = new Map();
   for (const slide of slides) {
     if (slide.post && slide.post.media_url) images.set(slide.id, await loadShareImage(slide.post.media_url));
+    await preloadFloatIcons(slide);
   }
   return images;
 }
