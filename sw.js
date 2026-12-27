@@ -7,7 +7,7 @@
    lookups match the full URL (query included), so versions never
    cross-pair from cache either. Keep APP_VERSION in step with
    BUILD_VERSION in app.js. */
-const APP_VERSION = "7";
+const APP_VERSION = "8";
 const CACHE = `pixelfed-wrapped-v${APP_VERSION}`;
 /* The ffmpeg.wasm core files (ffmpeg-core/, about 31 MB) live in their
    own cache. They are vendored into the app and served same-origin;
@@ -31,6 +31,10 @@ const SHELL = [
   "./icons/icon-192.png",
   "./icons/icon-512.png",
   "./icons/icon-maskable-512.png",
+  "./assets/top/708992975020311998.jpg",
+  "./assets/top/867742300723702430.webp",
+  "./assets/top/1027026256174998472.jpg",
+  "./assets/top/1039722695987540954.jpg",
   `./ffmpeg-worker/worker.js${V}`,
   `./ffmpeg-worker/const.js${V}`,
   `./ffmpeg-worker/errors.js${V}`,

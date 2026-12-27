@@ -7,7 +7,7 @@
    paths, the service worker registration) and into the page-load
    version guard at the bottom of this file. Bump it, and the service
    worker's APP_VERSION, on every deploy. */
-const BUILD_VERSION = "7";
+const BUILD_VERSION = "8";
 
 const DATA = window.WRAPPED_DATA;
 const ACCOUNTS = {
