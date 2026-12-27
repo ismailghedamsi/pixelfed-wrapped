@@ -7,7 +7,7 @@
    paths, the service worker registration) and into the page-load
    version guard at the bottom of this file. Bump it, and the service
    worker's APP_VERSION, on every deploy. */
-const BUILD_VERSION = "6";
+const BUILD_VERSION = "7";
 
 const DATA = window.WRAPPED_DATA;
 const ACCOUNTS = {
@@ -616,22 +616,6 @@ function paintSlide(g, slide, W, H, anim) {
     g.drawImage(img, x + (size - dw) / 2, 250 + (size - dh) / 2, dw, dh);
     g.restore(); y = 920;
   }
-  if (slide.monthly && slide.monthly.length > 0) {
-    const max = Math.max(1, ...slide.monthly.map((mm) => mm.count));
-    const chartW = W - pad * 2;
-    const slot = chartW / slide.monthly.length;
-    const barW = Math.min(64, slot * 0.62);
-    const base = 800;
-    slide.monthly.forEach((mm, i) => {
-      const grow = easeOutCubic(p * 1.7 - i * 0.045);
-      const h = Math.max(8, (mm.count / max) * 300) * grow;
-      if (h <= 0) return;
-      g.fillStyle = accentHex; g.globalAlpha = enter * (0.45 + 0.55 * (mm.count / max));
-      g.beginPath(); g.roundRect(pad + i * slot + (slot - barW) / 2, base - h, barW, h, 10); g.fill();
-      g.globalAlpha = enter;
-    });
-    y = base + 110;
-  }
   g.fillStyle = "#f4f1ea";
   if (slide.value !== undefined) {
     const shown = Math.round(slide.value * easeOutCubic(p * 1.5)); // count-up
@@ -641,29 +625,51 @@ function paintSlide(g, slide, W, H, anim) {
     if (g.measureText(text).width > W - pad * 2) { size = 170; g.font = `900 ${size}px Archivo, system-ui, sans-serif`; }
     g.fillText(text, pad, y + 160); y += 250;
   } else if (slide.headline) {
-    g.font = "900 150px Archivo, system-ui, sans-serif";
+    const hSize = slide.tags ? 116 : 150;
+    const hStep = slide.tags ? 136 : 165;
+    g.font = `900 ${hSize}px Archivo, system-ui, sans-serif`;
     const lines = wrapText(g, slide.headline, W - pad * 2).slice(0, 3);
-    for (const line of lines) { g.fillText(line, pad, y + 60); y += 165; }
+    for (const line of lines) { g.fillText(line, pad, y + (slide.tags ? 50 : 60)); y += hStep; }
     y += 20;
   }
   if (slide.label) {
     g.save(); g.globalAlpha = enter * clamp01(p * 2.5 - 0.5);
     g.font = "600 52px Archivo, system-ui, sans-serif"; g.fillStyle = "#f4f1ea";
-    const labelLines = wrapText(g, slide.label, W - pad * 2).slice(0, 3);
+    const maxLabelLines = slide.post ? (img ? 3 : 6) : 3;
+    const labelLines = wrapText(g, slide.label, W - pad * 2).slice(0, maxLabelLines);
     for (const line of labelLines) { g.fillText(line, pad, y); y += 68; }
     g.restore();
   }
+  if (slide.monthly && slide.monthly.length > 0) {
+    // Bars sit BELOW the headline and label, ending above the footer zone:
+    // nothing on this slide may reach the handle at H - 120.
+    const max = Math.max(1, ...slide.monthly.map((mm) => mm.count));
+    const chartW = W - pad * 2;
+    const slot = chartW / slide.monthly.length;
+    const barW = Math.min(64, slot * 0.62);
+    const base = H - 210;
+    const maxH = Math.max(60, base - (y + 30));
+    slide.monthly.forEach((mm, i) => {
+      const grow = easeOutCubic(p * 1.7 - i * 0.045);
+      const h = Math.max(8, (mm.count / max) * maxH) * grow;
+      if (h <= 0) return;
+      g.fillStyle = accentHex; g.globalAlpha = enter * (0.45 + 0.55 * (mm.count / max));
+      g.beginPath(); g.roundRect(pad + i * slot + (slot - barW) / 2, base - h, barW, h, 10); g.fill();
+      g.globalAlpha = enter;
+    });
+    y = base;
+  }
   if (slide.tags) {
-    let ty = y + 30;
+    let ty = y + 24;
     slide.tags.slice(0, 6).forEach((t, i) => {
       g.save(); g.globalAlpha = enter * clamp01(p * 2.2 - i * 0.22);
-      g.font = "700 54px Archivo, system-ui, sans-serif"; g.fillStyle = accentHex;
+      g.font = "700 48px Archivo, system-ui, sans-serif"; g.fillStyle = accentHex;
       g.fillText(`#${t[0]}`, pad, ty);
       const w = g.measureText(`#${t[0]}`).width;
-      g.fillStyle = "#9a93a3"; g.font = "600 44px Archivo, system-ui, sans-serif";
+      g.fillStyle = "#9a93a3"; g.font = "600 40px Archivo, system-ui, sans-serif";
       g.fillText(`  ${fmt(t[1])}`, pad + w, ty);
       g.restore();
-      ty += 84;
+      ty += 62;
     });
     y = ty;
   }
