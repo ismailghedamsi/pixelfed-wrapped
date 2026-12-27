@@ -3,6 +3,12 @@
    snapshot in data.js (no backend, no API keys). */
 "use strict";
 
+/* Build version, stamped into asset URLs (index.html, the ffmpeg
+   paths, the service worker registration) and into the page-load
+   version guard at the bottom of this file. Bump it, and the service
+   worker's APP_VERSION, on every deploy. */
+const BUILD_VERSION = "6";
+
 const DATA = window.WRAPPED_DATA;
 const ACCOUNTS = {
   ismailghedamsi: { key: "albums", label: "Album Artwork", handle: "@ismailghedamsi", profileUrl: "https://pixelfed.social/ismailghedamsi" },
@@ -19,6 +25,15 @@ const state = {
   busy: null,
   shareNote: "",
   installPrompt: null,
+  /* Two-step sharing: files are fully rendered/encoded BEFORE the share
+     tap, because navigator.share() only works inside the tap's transient
+     user activation, which a long async render or encode outlives.
+     prep: pre-rendered slide PNGs for the current selection.
+     zipAsset: the prepared slides ZIP, ready to share or save.
+     videoAsset: the encoded deck video, ready to share or save. */
+  prep: null,
+  zipAsset: null,
+  videoAsset: null,
 };
 
 const $app = document.getElementById("app");
@@ -373,6 +388,7 @@ function renderStart() {
   document.getElementById("playBtn").addEventListener("click", () => {
     state.slideIndex = 0; state.direction = 1; state.shareNote = "";
     state.selected = new Set(buildSlides().map((_, i) => i));
+    state.prep = null; state.zipAsset = null; state.videoAsset = null; // new deck: stale shares go
     state.playing = true;
     renderDeck();
   });
@@ -460,30 +476,62 @@ function finalePanel() {
     </button>`;
   }).join("");
   const n = state.selected.size;
+  const prep = state.prep;
+  const prepReady = !!prep && prep.key === prepKey() && prep.status === "ready";
+  const prepWorking = !!prep && prep.key === prepKey() && prep.status === "working";
+  const va = state.videoAsset;
+  const za = state.zipAsset && state.zipAsset.key === prepKey() ? state.zipAsset : null;
   return `<div class="finale-panel">
     <h3>Share your Wrapped</h3>
-    <p class="fin-sub">Tap thumbnails to pick the slides. Share sends the picked slides together as image files, in deck order, to the app you choose: Facebook or any similar target gets the images themselves, never a link. Save slides as ZIP packs the picked slides into one zip file on this device. The video goes out the same way, as the video file itself.</p>
+    <p class="fin-sub">Tap thumbnails to pick the slides. Share sends the picked slides together as image files, in deck order, to the app you choose: Facebook or any similar target gets the images themselves, never a link. Prepare ZIP packs the picked slides into one zip file, one slide at a time; once it is ready, Share ZIP or Save ZIP sends it from a fresh tap. The video is made first; once it is ready, Share video sends the video file itself.</p>
     <div class="thumb-grid" role="group" aria-label="Slides to share together">${thumbs}</div>
     <div class="fin-btn-row">
-      <button class="fin-btn" type="button" id="shareBtn" ${state.busy || n === 0 ? "disabled" : ""} style="background:${accent};color:var(--on-accent)">${icon("share", 16)} ${state.busy === "share" ? "Preparing images…" : `Share ${n} slide${n === 1 ? "" : "s"} together`}</button>
-      <button class="fin-btn secondary" type="button" id="saveBtn" ${state.busy || n === 0 ? "disabled" : ""}>${icon("download", 16)} ${state.busy === "zip" ? "Building ZIP…" : "Save slides as ZIP"}</button>
+      <button class="fin-btn" type="button" id="shareBtn" ${state.busy || prepWorking || n === 0 ? "disabled" : ""} style="background:${accent};color:var(--on-accent)">${icon("share", 16)} ${prepWorking ? "Preparing images…" : `Share ${n} slide${n === 1 ? "" : "s"} together`}</button>
     </div>
+    ${za ? `
+    <div class="fin-btn-row">
+      <button class="fin-btn" type="button" id="shareZipBtn" ${state.busy || !za.canShare ? "disabled" : ""} style="background:${accent};color:var(--on-accent)">${icon("share", 16)} Share ZIP</button>
+      <button class="fin-btn secondary" type="button" id="saveZipBtn" ${state.busy ? "disabled" : ""}>${icon("download", 16)} Save ZIP</button>
+    </div>` : `
+    <div class="fin-btn-row">
+      <button class="fin-btn secondary" type="button" id="zipBtn" ${state.busy || n === 0 ? "disabled" : ""}>${icon("download", 16)} ${state.busy === "zip" ? "Building ZIP…" : "Prepare ZIP"}</button>
+    </div>`}
+    ${va ? `
+    <div class="fin-btn-row">
+      <button class="fin-btn" type="button" id="shareVideoBtn" ${state.busy || !va.canShare ? "disabled" : ""} style="background:${accent};color:var(--on-accent)">${icon("share", 16)} Share video</button>
+      <button class="fin-btn secondary" type="button" id="saveVideoBtn" ${state.busy ? "disabled" : ""}>${icon("download", 16)} Save video</button>
+    </div>` : `
     <div class="fin-btn-row">
       <button class="fin-btn secondary" type="button" id="videoBtn" ${state.busy ? "disabled" : ""}>${icon("video", 16)} ${state.busy === "video" ? "Recording…" : "Share animated video"}</button>
-    </div>
-    <button class="fin-text-btn" type="button" id="savePngBtn" ${state.busy || n === 0 ? "disabled" : ""}>${state.busy === "save" ? "Saving…" : "or save the PNGs one by one"}</button>
+    </div>`}
+    <button class="fin-text-btn" type="button" id="savePngBtn" ${state.busy || prepWorking || n === 0 ? "disabled" : ""}>${state.busy === "save" ? "Saving…" : "or save the PNGs one by one"}</button>
+    ${va ? `<button class="fin-text-btn" type="button" id="remakeVideoBtn" ${state.busy ? "disabled" : ""}>remake the video</button>` : ""}
   </div>`;
 }
 function wireFinale() {
   $app.querySelectorAll("[data-thumb]").forEach((b) => b.addEventListener("click", () => {
     const j = parseInt(b.getAttribute("data-thumb"), 10);
     if (state.selected.has(j)) state.selected.delete(j); else state.selected.add(j);
+    state.zipAsset = null; // the prepared ZIP no longer matches the selection
     renderDeck();
   }));
   document.getElementById("shareBtn").addEventListener("click", shareSelectedImages);
-  document.getElementById("saveBtn").addEventListener("click", saveSlidesZip);
+  const zb = document.getElementById("zipBtn");
+  if (zb) zb.addEventListener("click", prepareZip);
+  const szb = document.getElementById("shareZipBtn");
+  if (szb) szb.addEventListener("click", shareReadyZip);
+  const dzb = document.getElementById("saveZipBtn");
+  if (dzb) dzb.addEventListener("click", saveReadyZip);
   document.getElementById("savePngBtn").addEventListener("click", saveSelectedImages);
-  document.getElementById("videoBtn").addEventListener("click", shareAnimatedVideo);
+  const vb = document.getElementById("videoBtn");
+  if (vb) vb.addEventListener("click", generateVideo);
+  const svb = document.getElementById("shareVideoBtn");
+  if (svb) svb.addEventListener("click", shareReadyVideo);
+  const dvb = document.getElementById("saveVideoBtn");
+  if (dvb) dvb.addEventListener("click", saveReadyVideo);
+  const rvb = document.getElementById("remakeVideoBtn");
+  if (rvb) rvb.addEventListener("click", () => { state.videoAsset = null; generateVideo(); });
+  ensurePrep();
 }
 
 /* ------------------------- slide rendering for share ---------------------- */
@@ -499,7 +547,17 @@ function wrapText(g, text, maxWidth) {
 }
 async function loadShareImage(url) {
   try {
-    const resp = await fetch(url, { mode: "cors" });
+    // Bounded wait: a hung fetch (dead network, a stuck service worker)
+    // must not stall the share prep or the video build forever; the
+    // slide simply renders without the photo.
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 10000);
+    let resp;
+    try {
+      resp = await fetch(url, { mode: "cors", signal: ctl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
     if (!resp.ok) return null;
     const blob = await resp.blob();
     const objUrl = URL.createObjectURL(blob);
@@ -665,65 +723,95 @@ function dosDateTime(d) {
   const date = (((d.getFullYear() - 1980) & 0x7f) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
   return { time, date };
 }
-async function buildZipBlob(entries) {
-  // entries: [{ name, blob }] in archive order
+/* Streaming ZIP writer: entries are added ONE at a time and each
+   entry's bytes become part of the archive immediately, so the caller
+   can render a slide, add it, and release the canvas and blob before
+   rendering the next. Peak memory is one slide plus the growing
+   archive, never the whole slide set plus the archive. */
+function createZipWriter() {
   const encoder = new TextEncoder();
   const localParts = [];
   const centralParts = [];
   let offset = 0;
+  let count = 0;
   const now = dosDateTime(new Date());
-  for (const entry of entries) {
-    const nameBytes = encoder.encode(entry.name);
-    const data = new Uint8Array(await entry.blob.arrayBuffer());
-    const crc = crc32(data);
-    const local = new DataView(new ArrayBuffer(30));
-    local.setUint32(0, 0x04034b50, true);
-    local.setUint16(4, 20, true);            // version needed
-    local.setUint16(6, 0x0800, true);        // UTF-8 filename flag
-    local.setUint16(8, 0, true);             // method: store
-    local.setUint16(10, now.time, true);
-    local.setUint16(12, now.date, true);
-    local.setUint32(14, crc, true);
-    local.setUint32(18, data.length, true);  // compressed size
-    local.setUint32(22, data.length, true);  // uncompressed size
-    local.setUint16(26, nameBytes.length, true);
-    local.setUint16(28, 0, true);            // extra field length
-    localParts.push(new Uint8Array(local.buffer), nameBytes, data);
-    const central = new DataView(new ArrayBuffer(46));
-    central.setUint32(0, 0x02014b50, true);
-    central.setUint16(4, 20, true);          // version made by
-    central.setUint16(6, 20, true);          // version needed
-    central.setUint16(8, 0x0800, true);
-    central.setUint16(10, 0, true);
-    central.setUint16(12, now.time, true);
-    central.setUint16(14, now.date, true);
-    central.setUint32(16, crc, true);
-    central.setUint32(20, data.length, true);
-    central.setUint32(24, data.length, true);
-    central.setUint16(28, nameBytes.length, true);
-    central.setUint32(42, offset, true);     // local header offset
-    centralParts.push(new Uint8Array(central.buffer), nameBytes);
-    offset += 30 + nameBytes.length + data.length;
-  }
-  const centralSize = centralParts.reduce((sum, part) => sum + part.length, 0);
-  const end = new DataView(new ArrayBuffer(22));
-  end.setUint32(0, 0x06054b50, true);
-  end.setUint16(8, entries.length, true);
-  end.setUint16(10, entries.length, true);
-  end.setUint32(12, centralSize, true);
-  end.setUint32(16, offset, true);
-  return new Blob([...localParts, ...centralParts, new Uint8Array(end.buffer)], { type: "application/zip" });
+  return {
+    async add(name, blob) {
+      const nameBytes = encoder.encode(name);
+      const data = new Uint8Array(await blob.arrayBuffer());
+      const crc = crc32(data);
+      const local = new DataView(new ArrayBuffer(30));
+      local.setUint32(0, 0x04034b50, true);
+      local.setUint16(4, 20, true);            // version needed
+      local.setUint16(6, 0x0800, true);        // UTF-8 filename flag
+      local.setUint16(8, 0, true);             // method: store
+      local.setUint16(10, now.time, true);
+      local.setUint16(12, now.date, true);
+      local.setUint32(14, crc, true);
+      local.setUint32(18, data.length, true);  // compressed size
+      local.setUint32(22, data.length, true);  // uncompressed size
+      local.setUint16(26, nameBytes.length, true);
+      local.setUint16(28, 0, true);            // extra field length
+      localParts.push(new Uint8Array(local.buffer), nameBytes, data);
+      const central = new DataView(new ArrayBuffer(46));
+      central.setUint32(0, 0x02014b50, true);
+      central.setUint16(4, 20, true);          // version made by
+      central.setUint16(6, 20, true);          // version needed
+      central.setUint16(8, 0x0800, true);
+      central.setUint16(10, 0, true);
+      central.setUint16(12, now.time, true);
+      central.setUint16(14, now.date, true);
+      central.setUint32(16, crc, true);
+      central.setUint32(20, data.length, true);
+      central.setUint32(24, data.length, true);
+      central.setUint16(28, nameBytes.length, true);
+      central.setUint32(42, offset, true);     // local header offset
+      centralParts.push(new Uint8Array(central.buffer), nameBytes);
+      offset += 30 + nameBytes.length + data.length;
+      count++;
+    },
+    finish() {
+      const centralSize = centralParts.reduce((sum, part) => sum + part.length, 0);
+      const end = new DataView(new ArrayBuffer(22));
+      end.setUint32(0, 0x06054b50, true);
+      end.setUint16(8, count, true);
+      end.setUint16(10, count, true);
+      end.setUint32(12, centralSize, true);
+      end.setUint32(16, offset, true);
+      return new Blob([...localParts, ...centralParts, new Uint8Array(end.buffer)], { type: "application/zip" });
+    },
+  };
 }
 
 /* --------------------------------- sharing -------------------------------- */
-async function shareFiles(files) {
-  const payload = { files };
-  if (files.length > 0 && navigator.canShare && navigator.canShare(payload) && navigator.share) {
-    await navigator.share(payload);
-    return "shared";
-  }
-  for (const file of files) downloadBlob(file, file.name);
-  return "downloaded";
+/* navigator.share() requires transient user activation: it must be called
+   synchronously inside a tap handler. Any await before it (rendering
+   slides, encoding a video) lets the activation expire and share()
+   rejects. So every shareable file is prepared ahead of the tap (the
+   prep render below for the images, prepareZip for the ZIP,
+   generateVideo for the video), and
+   the tap handlers call share() as their first real action. */
+function errText(err) {
+  if (!err) return "unknown error";
+  const name = err.name || "Error";
+  const msg = err.message || String(err);
+  return msg && msg !== name ? `${name}: ${msg}` : name;
+}
+function isAbort(err) { return !!err && err.name === "AbortError"; }
+function canShareFiles(files) {
+  if (!files.length || !navigator.share || !navigator.canShare) return false;
+  try { return navigator.canShare({ files }); } catch { return false; }
+}
+/* Calls navigator.share() immediately (no await before it) with a
+   files-only payload. Resolves "shared", or "unavailable" when this
+   browser cannot share files at all. Rejects with the share error. */
+function shareFilesNow(files) {
+  if (!canShareFiles(files)) return Promise.resolve("unavailable");
+  return navigator.share({ files }).then(() => "shared");
+}
+
+function slideFileName(slide, i) {
+  return `pixelfed-wrapped-${meta().key}-${state.period === "all" ? "all-time" : state.period}-${String(i + 1).padStart(2, "0")}-${slide.id}.png`;
 }
 async function renderSelectedFiles() {
   const indices = slidesCache.map((_, i) => i).filter((i) => state.selected.has(i));
@@ -733,62 +821,182 @@ async function renderSelectedFiles() {
     const canvas = await renderSlideCanvas(s);
     const blob = canvas ? await canvasToBlob(canvas) : null;
     if (!blob) continue;
-    const filename = `pixelfed-wrapped-${meta().key}-${state.period === "all" ? "all-time" : state.period}-${String(i + 1).padStart(2, "0")}-${s.id}.png`;
-    files.push(new File([blob], filename, { type: "image/png" }));
+    files.push(new File([blob], slideFileName(s, i), { type: "image/png" }));
   }
   return files;
 }
 function setBusy(b, note) { state.busy = b; if (note !== undefined) state.shareNote = note; renderDeck(); }
-async function shareSelectedImages() {
+
+/* Pre-render for the image share: runs as soon as the finale shows and
+   whenever the selection changes, so the PNG files are already built
+   when the user taps Share and share() can fire synchronously inside
+   that tap. Keyed by account, period and selection; a stale render
+   never overwrites a newer one. (The ZIP is NOT built here: it has its
+   own prepare step below, streaming one slide at a time, because
+   holding every PNG plus the ZIP at once spiked memory on phones.) */
+function prepKey() {
+  const sel = [...state.selected].sort((a, b) => a - b).join(",");
+  return `${meta().key}|${state.period}|${sel}`;
+}
+function ensurePrep() {
+  if (state.selected.size === 0) { state.prep = null; return; }
+  const key = prepKey();
+  if (state.prep && state.prep.key === key) return;
+  const prep = { key, status: "working", files: [], error: null };
+  state.prep = prep;
+  (async () => {
+    try {
+      const files = await renderSelectedFiles();
+      if (state.prep !== prep) return; // superseded by a newer selection
+      prep.files = files; prep.status = "ready";
+    } catch (err) {
+      if (state.prep !== prep) return;
+      prep.status = "error"; prep.error = err;
+    }
+    // Refresh the finale buttons (Preparing… -> ready), unless a video
+    // encode owns the panel right now; its own re-render will pick this up.
+    if (state.playing && !state.busy && slidesCache.length && state.slideIndex === slidesCache.length - 1) renderDeck();
+  })();
+}
+function readyPrep() {
+  const prep = state.prep;
+  return prep && prep.key === prepKey() && prep.status === "ready" ? prep : null;
+}
+/* Gate for the image/PNG taps: returns the pre-rendered prep, or
+   explains in the note why the tap cannot share yet and returns null. */
+function prepForTap() {
+  const prep = readyPrep();
+  if (prep) return prep;
+  const cur = state.prep;
+  if (cur && cur.key === prepKey() && cur.status === "error") {
+    state.prep = null; ensurePrep();
+    state.shareNote = `Preparing the images hit a snag (${errText(cur.error)}). Preparing again, try in a moment.`;
+  } else {
+    ensurePrep();
+    state.shareNote = "Still preparing the slide images, one moment, then tap again.";
+  }
+  renderDeck();
+  return null;
+}
+
+function shareSelectedImages() {
   if (state.busy) return;
   if (state.selected.size === 0) { state.shareNote = "Select at least one slide from the thumbnails to share."; renderDeck(); return; }
-  setBusy("share", "");
-  try {
-    const files = await renderSelectedFiles();
-    if (files.length === 0) { setBusy(null, "Couldn't render the selected slides as images."); return; }
-    const result = await shareFiles(files);
-    setBusy(null, result === "downloaded"
+  const prep = prepForTap();
+  if (!prep) return;
+  if (prep.files.length === 0) { state.shareNote = "Couldn't render the selected slides as images."; renderDeck(); return; }
+  // share() fires now, synchronously inside the tap, with files that were
+  // rendered ahead of time: the tap's user activation is still alive.
+  shareFilesNow(prep.files).then((result) => {
+    state.shareNote = result === "unavailable"
       ? "File sharing isn't available here, so the slide images were saved to this device instead. In Facebook, start a new post, tap Photo/Video and pick them: the post is the images themselves, no link attached."
-      : "");
-  } catch (err) {
-    if (!(err instanceof DOMException && err.name === "AbortError")) {
-      setBusy(null, "Sharing didn't go through. Try Save images instead, then attach the saved files in the app.");
-    } else setBusy(null, "");
-  }
+      : "";
+    if (result === "unavailable") for (const f of prep.files) downloadBlob(f, f.name);
+    renderDeck();
+  }).catch((err) => {
+    state.shareNote = isAbort(err) ? "Share cancelled." : `Sharing didn't go through (${errText(err)}). Try Save slides as ZIP instead, then attach the saved files in the app.`;
+    renderDeck();
+  });
 }
-async function saveSlidesZip() {
+/* Updates the finale status line in place during a long build, without
+   a full re-render (which would lose the panel's scroll position). */
+function liveNote(text) {
+  state.shareNote = text;
+  const noteEl = document.querySelector(".share-note");
+  if (noteEl) noteEl.textContent = text;
+}
+/* ZIP step 1: prepare. Builds the archive streaming, one slide at a
+   time: render a slide, write its PNG bytes into the ZIP, release the
+   canvas and blob, then move to the next. Peak memory is one slide's
+   canvas and PNG plus the growing archive. The finished Blob is held in
+   state.zipAsset; sharing and saving are separate fresh taps, because a
+   programmatic download or share() fired after this long async build is
+   unreliable in an installed standalone app (the tap's activation is
+   gone by then). */
+async function prepareZip() {
   if (state.busy) return;
   if (state.selected.size === 0) { state.shareNote = "Select at least one slide from the thumbnails to save."; renderDeck(); return; }
-  setBusy("zip", "");
+  setBusy("zip", "Building the ZIP, one slide at a time…");
+  let stage = "starting the ZIP";
   try {
-    const files = await renderSelectedFiles();
-    if (files.length === 0) { setBusy(null, "Couldn't render the selected slides as images."); return; }
-    const zipBlob = await buildZipBlob(files.map((f) => ({ name: f.name, blob: f })));
-    const zipFile = new File([zipBlob], "pixelfed-wrapped-slides.zip", { type: "application/zip" });
-    const result = await shareFiles([zipFile]);
-    setBusy(null, result === "downloaded"
-      ? `Saved pixelfed-wrapped-slides.zip with ${files.length} slide image${files.length === 1 ? "" : "s"} inside, in deck order. Unzip it and attach the images from the app's own Photo/Video picker: the post is the images themselves, no link attached.`
-      : `Shared pixelfed-wrapped-slides.zip with ${files.length} slide image${files.length === 1 ? "" : "s"} inside, in deck order.`);
+    const indices = slidesCache.map((_, i) => i).filter((i) => state.selected.has(i));
+    const writer = createZipWriter();
+    let done = 0;
+    for (const i of indices) {
+      liveNote(`Adding slide ${done + 1} of ${indices.length} to the ZIP…`);
+      stage = `rendering slide ${done + 1} of ${indices.length} for the ZIP`;
+      const canvas = await renderSlideCanvas(slidesCache[i]);
+      if (!canvas) continue;
+      const blob = await canvasToBlob(canvas);
+      canvas.width = 0; canvas.height = 0; // release the slide's pixels before the next render
+      if (!blob) continue;
+      stage = `adding slide ${done + 1} of ${indices.length} to the ZIP`;
+      await writer.add(slideFileName(slidesCache[i], i), blob);
+      done++;
+    }
+    if (done === 0) { setBusy(null, "Couldn't render the selected slides as images."); return; }
+    stage = "finishing the ZIP";
+    const blob = writer.finish();
+    const name = "pixelfed-wrapped-slides.zip";
+    const sizeMB = blob.size / (1024 * 1024);
+    const sizeText = `${sizeMB >= 10 ? sizeMB.toFixed(0) : sizeMB.toFixed(1)} MB`;
+    const probe = new File([blob], name, { type: "application/zip" });
+    const canShare = canShareFiles([probe]);
+    state.zipAsset = { blob, name, sizeText, canShare, count: done, key: prepKey() };
+    setBusy(null, canShare
+      ? `Your ZIP is ready (${sizeText}, ${done} slide image${done === 1 ? "" : "s"} inside, in deck order). Tap Share ZIP to send it, or Save ZIP to keep it on this device.`
+      : `Your ZIP is ready (${sizeText}, ${done} slide image${done === 1 ? "" : "s"} inside, in deck order), but this browser can't share files from a web page. Tap Save ZIP to keep it on this device.`);
   } catch (err) {
-    if (!(err instanceof DOMException && err.name === "AbortError")) {
-      setBusy(null, "Saving the ZIP didn't go through. Try again.");
-    } else setBusy(null, "");
+    setBusy(null, `Building the ZIP didn't go through at ${stage} (${errText(err)}).`);
   }
+}
+/* ZIP step 2: share. The File is built synchronously from the prepared
+   Blob as the first action of the tap, and share() is called before any
+   await, inside this tap's user activation. */
+function shareReadyZip() {
+  const za = state.zipAsset;
+  if (!za || state.busy) return;
+  const file = new File([za.blob], za.name, { type: "application/zip" });
+  if (!canShareFiles([file])) {
+    state.shareNote = "This browser can't share files from a web page. Use Save ZIP instead, then attach the saved file from the app's own file picker.";
+    renderDeck();
+    return;
+  }
+  navigator.share({ files: [file] }).then(() => {
+    state.shareNote = `Shared ${za.name} with ${za.count} slide image${za.count === 1 ? "" : "s"} inside, in deck order.`;
+    renderDeck();
+  }).catch((err) => {
+    state.shareNote = isAbort(err) ? "Share cancelled." : `Sharing the ZIP didn't go through (${errText(err)}). Try Save ZIP instead.`;
+    renderDeck();
+  });
+}
+/* ZIP step 2 (other half): save, from its own fresh tap. */
+function saveReadyZip() {
+  const za = state.zipAsset;
+  if (!za || state.busy) return;
+  try {
+    downloadBlob(za.blob, za.name);
+    state.shareNote = `Saved ${za.name} (${za.sizeText}) with ${za.count} slide image${za.count === 1 ? "" : "s"} inside, in deck order. Unzip it and attach the images from the app's own Photo/Video picker: the post is the images themselves, no link attached.`;
+  } catch (err) {
+    state.shareNote = `Saving the ZIP didn't go through (${errText(err)}).`;
+  }
+  renderDeck();
 }
 async function saveSelectedImages() {
   if (state.busy) return;
   if (state.selected.size === 0) { state.shareNote = "Select at least one slide from the thumbnails to save."; renderDeck(); return; }
+  const prep = prepForTap();
+  if (!prep) return;
+  if (prep.files.length === 0) { state.shareNote = "Couldn't render the selected slides as images."; renderDeck(); return; }
   setBusy("save", "");
   try {
-    const files = await renderSelectedFiles();
-    if (files.length === 0) { setBusy(null, "Couldn't render the selected slides as images."); return; }
-    for (let n = 0; n < files.length; n++) {
-      downloadBlob(files[n], files[n].name);
-      if (n < files.length - 1) await sleep(450);
+    for (let n = 0; n < prep.files.length; n++) {
+      downloadBlob(prep.files[n], prep.files[n].name);
+      if (n < prep.files.length - 1) await sleep(450);
     }
-    setBusy(null, `Saved ${files.length} slide image${files.length === 1 ? "" : "s"} to this device. In Facebook, start a new post, tap Photo/Video and pick ${files.length === 1 ? "it" : "them"}: the post is the image${files.length === 1 ? "" : "s"} themselves, no link attached. Same in any other app.`);
-  } catch {
-    setBusy(null, "Saving the images didn't go through. Try again.");
+    setBusy(null, `Saved ${prep.files.length} slide image${prep.files.length === 1 ? "" : "s"} to this device. In Facebook, start a new post, tap Photo/Video and pick ${prep.files.length === 1 ? "it" : "them"}: the post is the image${prep.files.length === 1 ? "" : "s"} themselves, no link attached. Same in any other app.`);
+  } catch (err) {
+    setBusy(null, `Saving the images didn't go through (${errText(err)}).`);
   }
 }
 
@@ -902,48 +1110,175 @@ async function recordAnimatedDeck(slides, onProgress) {
    headers are needed (works on GitHub Pages). All packages are pinned;
    the core is downloaded once on first use and then served from the
    service worker cache for later offline use. Any failure here falls
-   back to the captureStream + MediaRecorder path. */
-const FFMPEG_PINS = {
-  ffmpegEsm: "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js",
-  coreBase: "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm",
+   back to the captureStream + MediaRecorder path.
+   SEGMENTED, LOW MEMORY: the encode never holds the whole deck's frames
+   in the wasm filesystem at once. Each slide is rendered, encoded to a
+   small part MP4 and its frames deleted before the next slide starts;
+   the parts are then joined with the concat demuxer and a stream copy.
+   Peak frame memory is one slide's frames (36 at 12 fps x 3 s). A part
+   that fails is retried once as-is, then once more in a lighter pass
+   (half the frames, lower JPEG quality, output still 1080x1350 at
+   12 fps); only a part that fails all three tries fails the video, and
+   the thrown error names the part and quotes the ffmpeg log. */
+/* Everything ffmpeg is vendored into this app and loaded SAME-ORIGIN;
+   nothing comes from a CDN at runtime. Cross-origin blob-URL core loads
+   were the fragile step in Edge (blob workers plus tracking prevention),
+   so the pinned packages live beside the app, unmodified:
+   ffmpeg/ is @ffmpeg/ffmpeg 0.12.15 (dist/esm), ffmpeg-core/ is the
+   single-thread @ffmpeg/core (dist/esm), and ffmpeg-worker/ holds the
+   same library's class worker files. One matched set: the worker's
+   const.js declares CORE_VERSION 0.12.9, and the vendored core files
+   are that exact set (the 0.12.9 and 0.12.10 core tags ship
+   byte-identical esm files; these are the worker's declared version). */
+const FFMPEG_URLS = {
+  lib: new URL(`ffmpeg/index.js?v=${BUILD_VERSION}`, window.location.href).href,
+  classWorker: new URL(`ffmpeg-worker/worker.js?v=${BUILD_VERSION}`, window.location.href).href,
+  coreJS: new URL(`ffmpeg-core/ffmpeg-core.js?v=${BUILD_VERSION}`, window.location.href).href,
+  coreWasm: new URL(`ffmpeg-core/ffmpeg-core.wasm?v=${BUILD_VERSION}`, window.location.href).href,
 };
-const VIDEO_FPS_OUT = 24;
+const VIDEO_FPS_OUT = 12;
+const VIDEO_JPEG_QUALITY = 0.82;
 let ffmpegPromise = null;
-/* Same job as @ffmpeg/util's toBlobURL, kept local to avoid another
-   package: the core is fetched and handed to the worker as a blob URL. */
-async function toBlobURL(url, mimeType) {
-  const resp = await fetch(url);
-  if (!resp.ok) throw new Error(`download failed (${resp.status}): ${url}`);
-  const blob = await resp.blob();
-  return URL.createObjectURL(new Blob([blob], { type: mimeType }));
+/* Last ffmpeg log lines, kept so encode failures can quote the real
+   encoder output instead of a generic message. */
+const ffmpegLogBuf = [];
+function ffmpegLogTail(n) {
+  return ffmpegLogBuf.slice(-n).join(" ").replace(/\s+/g, " ").trim().slice(-300);
 }
+let ffmpegInstance = null;
 function getFFmpeg(onNote) {
   if (!ffmpegPromise) {
     ffmpegPromise = (async () => {
       onNote("Downloading the video encoder, one time only (about 31 MB)… later runs use the cached copy.");
-      // The FFmpeg class loads as an ES module from the pinned CDN. Its
-      // class worker cannot be constructed cross-origin, so the worker
-      // files of the same pinned package are vendored into this app
-      // (ffmpeg-worker/, @ffmpeg/ffmpeg 0.12.15, MIT) and served
-      // same-origin; the worker module's own relative imports resolve
-      // against that folder.
-      const mod = await import(/* @vite-ignore */ FFMPEG_PINS.ffmpegEsm);
+      const mod = await import(/* @vite-ignore */ FFMPEG_URLS.lib);
       const FFmpegCtor = mod && mod.FFmpeg;
       if (!FFmpegCtor) throw new Error("ffmpeg.wasm did not initialise");
       const ffmpeg = new FFmpegCtor();
-      ffmpeg.on("log", () => { /* keep the console clean */ });
+      ffmpegInstance = ffmpeg;
+      ffmpeg.on("log", ({ message }) => {
+        if (message) { ffmpegLogBuf.push(String(message)); if (ffmpegLogBuf.length > 80) ffmpegLogBuf.shift(); }
+      });
       await ffmpeg.load({
-        classWorkerURL: new URL("ffmpeg-worker/worker.js", window.location.href).href,
-        coreURL: await toBlobURL(`${FFMPEG_PINS.coreBase}/ffmpeg-core.js`, "text/javascript"),
-        wasmURL: await toBlobURL(`${FFMPEG_PINS.coreBase}/ffmpeg-core.wasm`, "application/wasm"),
+        classWorkerURL: FFMPEG_URLS.classWorker,
+        coreURL: FFMPEG_URLS.coreJS,
+        wasmURL: FFMPEG_URLS.coreWasm,
       });
       return ffmpeg;
-    })().catch((err) => { ffmpegPromise = null; throw err; });
+    })().catch((err) => { ffmpegPromise = null; ffmpegInstance = null; throw err; });
   }
   return ffmpegPromise;
 }
+/* Tears the encoder instance down after a failure, so the next attempt
+   (retry or a later tap) starts from a fresh worker with an empty
+   virtual filesystem and clean memory: leftover frames and parts from
+   a failed attempt can never stack up and poison the next one. */
+async function resetFFmpeg() {
+  const inst = ffmpegInstance;
+  ffmpegPromise = null;
+  ffmpegInstance = null;
+  if (inst) { try { inst.terminate(); } catch { /* already dead */ } }
+}
+/* Runs one ffmpeg command for a named stage. A nonzero exit becomes an
+   error carrying the stage, the exit code and the tail of the encoder
+   log produced by that command: nothing is swallowed. */
+async function execFFmpeg(ffmpeg, args, stage) {
+  const logMark = ffmpegLogBuf.length;
+  const code = await ffmpeg.exec(args);
+  if (code !== 0) {
+    const tail = ffmpegLogBuf.slice(logMark).slice(-4).join(" ").replace(/\s+/g, " ").trim().slice(-300) || ffmpegLogTail(4);
+    throw new Error(`${stage}: ffmpeg exited with code ${code}${tail ? ` — ${tail}` : ""}`);
+  }
+}
+/* Reads an output file back from the encoder filesystem for a named
+   stage, verifying it exists and is non-empty BEFORE the caller relies
+   on it: a missing or empty output is an error naming the stage. */
+async function requireFsFile(ffmpeg, name, stage) {
+  let data = null;
+  try { data = await ffmpeg.readFile(name); } catch { data = null; }
+  if (!data || !data.length) throw new Error(`${stage}: ${name} is missing or empty in the encoder filesystem`);
+  return data;
+}
+const frameName = (f) => `frame_${String(f).padStart(4, "0")}.jpg`;
+async function deleteFrameFiles(ffmpeg, count) {
+  for (let f = 0; f < count; f++) { try { await ffmpeg.deleteFile(frameName(f)); } catch { /* already gone */ } }
+}
+/* Renders one slide's frames into the wasm FS and encodes them to a
+   small part MP4, then deletes the frames: the FS never holds more than
+   this one slide's frames. In "light" mode it paints half as many
+   frames at a lower input rate (the output rate conversion duplicates
+   them back, so the part keeps the same duration, size and frame rate)
+   with a lower JPEG quality: half the frame memory for a part that
+   already failed at full load. */
+async function encodeVideoPart(ffmpeg, ctx, seg, light) {
+  const { slides, images, segMs, framesPerSlide, reduced } = ctx;
+  const fpsIn = light ? VIDEO_FPS_OUT / 2 : VIDEO_FPS_OUT;
+  const count = light ? Math.max(1, Math.round(framesPerSlide / 2)) : framesPerSlide;
+  const quality = light ? 0.7 : VIDEO_JPEG_QUALITY;
+  const partName = `part_${String(seg).padStart(2, "0")}.mp4`;
+  const segStartMs = seg * segMs;
+  try {
+    for (let f = 0; f < count; f++) {
+      paintVideoFrame(ctx.g, ctx.fg, slides, images, segStartMs + (f / fpsIn) * 1000, segMs, !reduced);
+      const blob = await new Promise((resolve) => ctx.stage.toBlob(resolve, "image/jpeg", quality));
+      if (!blob) throw new Error("a video frame could not be rendered");
+      await ffmpeg.writeFile(frameName(f), new Uint8Array(await blob.arrayBuffer()));
+      if (f % 12 === 0) await sleep(0); // let the note repaint
+    }
+  } catch (err) {
+    await deleteFrameFiles(ffmpeg, count);
+    throw new Error(`rendering frames for slide ${seg + 1} of ${slides.length}: ${errText(err)}`);
+  }
+  try {
+    await execFFmpeg(ffmpeg, [
+      "-framerate", String(fpsIn),
+      "-i", "frame_%04d.jpg",
+      "-c:v", "libx264",
+      "-preset", "ultrafast",
+      "-crf", light ? "25" : "23",
+      "-pix_fmt", "yuv420p",
+      "-r", String(VIDEO_FPS_OUT),
+      partName,
+    ], `encoding slide ${seg + 1} of ${slides.length}`);
+  } finally {
+    await deleteFrameFiles(ffmpeg, count);
+  }
+  // Verify the part is really there and non-empty before moving on.
+  await requireFsFile(ffmpeg, partName, `checking the encoded slide ${seg + 1} of ${slides.length}`);
+  return partName;
+}
+/* One slide with its retries: full pass, one retry, then the lighter
+   pass. Throws only when all three fail, naming the slide and quoting
+   the encoder log, so the status line can show the real cause. */
+async function encodeVideoPartWithRetries(ffmpeg, ctx, seg, onNote) {
+  const total = ctx.slides.length;
+  let lastErr = null;
+  const attempts = [
+    { light: false, label: "full" },
+    { light: false, label: "retry" },
+    { light: true, label: "lighter" },
+  ];
+  for (const attempt of attempts) {
+    try {
+      onNote(attempt.label === "lighter"
+        ? `Slide ${seg + 1} of ${total} was heavy going, encoding it in a lighter pass…`
+        : `Rendering and encoding slide ${seg + 1} of ${total}…`);
+      const part = await encodeVideoPart(ffmpeg, ctx, seg, attempt.light);
+      if (attempt.label === "lighter") onNote(`Slide ${seg + 1} of ${total} encoded in the lighter pass; the rest keep full quality.`);
+      return part;
+    } catch (err) {
+      lastErr = err;
+      await deleteFrameFiles(ffmpeg, ctx.framesPerSlide); // no stale frames into the next attempt
+    }
+  }
+  throw new Error(`slide ${seg + 1} of ${total} failed to encode after 3 tries: ${errText(lastErr)}`);
+}
 async function encodeDeckVideoMP4(slides, onNote) {
-  const ffmpeg = await getFFmpeg(onNote);
+  let ffmpeg;
+  try {
+    ffmpeg = await getFFmpeg(onNote);
+  } catch (err) {
+    throw new Error(`loading the encoder: ${errText(err)}`);
+  }
   const W = 1080, H = 1350;
   const stage = document.createElement("canvas");
   stage.width = W; stage.height = H;
@@ -956,55 +1291,42 @@ async function encodeDeckVideoMP4(slides, onNote) {
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const segMs = reduced ? 1200 : VIDEO_SLIDE_MS;
   const framesPerSlide = Math.max(1, Math.round((segMs / 1000) * VIDEO_FPS_OUT));
-  const totalFrames = framesPerSlide * slides.length;
-  const frameName = (f) => `frame_${String(f).padStart(4, "0")}.jpg`;
-  onNote(`Rendering the animated frames… 0 of ${totalFrames}`);
-  for (let f = 0; f < totalFrames; f++) {
-    paintVideoFrame(g, fg, slides, images, (f / VIDEO_FPS_OUT) * 1000, segMs, !reduced);
-    const blob = await new Promise((resolve) => stage.toBlob(resolve, "image/jpeg", 0.88));
-    if (!blob) throw new Error("a video frame could not be rendered");
-    await ffmpeg.writeFile(frameName(f), new Uint8Array(await blob.arrayBuffer()));
-    if (f % 24 === 0 || f === totalFrames - 1) {
-      onNote(`Rendering the animated frames… ${f + 1} of ${totalFrames}`);
-      await sleep(0); // let the note repaint
-    }
-  }
-  onNote("Encoding the MP4…");
-  let lastPct = -1;
-  const onProgress = ({ progress }) => {
-    const pct = Math.round(progress * 100);
-    if (Number.isFinite(pct) && pct >= 0 && pct <= 100 && pct !== lastPct) {
-      lastPct = pct;
-      onNote(`Encoding the MP4… ${pct}%`);
-    }
-  };
-  ffmpeg.on("progress", onProgress);
-  let code;
+  const ctx = { slides, images, segMs, framesPerSlide, reduced, stage, g, fg };
+  const parts = [];
   try {
-    code = await ffmpeg.exec([
-      "-framerate", String(VIDEO_FPS_OUT),
-      "-i", "frame_%04d.jpg",
-      "-c:v", "libx264",
-      "-preset", "ultrafast",
-      "-crf", "23",
-      "-pix_fmt", "yuv420p",
-      "-r", String(VIDEO_FPS_OUT),
+    for (let seg = 0; seg < slides.length; seg++) {
+      parts.push(await encodeVideoPartWithRetries(ffmpeg, ctx, seg, onNote));
+    }
+    onNote("Joining the slides into one MP4…");
+    const list = parts.map((p) => `file '${p}'`).join("\n");
+    await ffmpeg.writeFile("concat.txt", new TextEncoder().encode(list));
+    await execFFmpeg(ffmpeg, [
+      "-f", "concat", "-safe", "0",
+      "-i", "concat.txt",
+      "-c", "copy",
       "-movflags", "+faststart",
       "wrapped.mp4",
-    ]);
+    ], "joining the slides");
+    // Output retrieval is a stage of its own: the joined file must
+    // exist and be non-empty before it is read into a Blob.
+    const data = await requireFsFile(ffmpeg, "wrapped.mp4", "reading the joined MP4");
+    const blob = new Blob([data], { type: "video/mp4" });
+    if (!blob.size) throw new Error("creating the video file: the encoded MP4 came back empty");
+    return blob;
   } finally {
-    try { ffmpeg.off("progress", onProgress); } catch { /* older wrapper */ }
+    for (const p of parts) { try { await ffmpeg.deleteFile(p); } catch { /* already gone */ } }
+    try { await ffmpeg.deleteFile("concat.txt"); } catch { /* already gone */ }
+    try { await ffmpeg.deleteFile("wrapped.mp4"); } catch { /* already gone */ }
+    await deleteFrameFiles(ffmpeg, framesPerSlide);
   }
-  if (code !== 0) throw new Error(`ffmpeg exited with code ${code}`);
-  const data = await ffmpeg.readFile("wrapped.mp4");
-  for (let f = 0; f < totalFrames; f++) { try { await ffmpeg.deleteFile(frameName(f)); } catch { /* already gone */ } }
-  try { await ffmpeg.deleteFile("wrapped.mp4"); } catch { /* already gone */ }
-  const blob = new Blob([data], { type: "video/mp4" });
-  if (!blob.size) throw new Error("ffmpeg produced an empty file");
-  return blob;
 }
 
-async function shareAnimatedVideo() {
+/* Step 1 of the video share: generation only. Encoding takes about a
+   minute, and by the time it finished the original tap's user activation
+   was long gone, so the old flow's share() call rejected on phones.
+   The finished Blob is kept in state.videoAsset; sharing and saving are
+   separate fresh taps below. */
+async function generateVideo() {
   if (state.busy) return;
   setBusy("video", "Preparing the animated video…");
   const note = (text) => {
@@ -1012,36 +1334,115 @@ async function shareAnimatedVideo() {
     const noteEl = document.querySelector(".share-note");
     if (noteEl) noteEl.textContent = text;
   };
+  let blob = null;
+  let mp4Err = null;
+  let recErr = null;
   try {
-    let blob = null;
-    try {
-      blob = await encodeDeckVideoMP4(slidesCache, note);
-    } catch { blob = null; }
-    if (!blob) {
-      note("The MP4 encoder didn't work here, so the browser's own recorder is making the video instead…");
-      try {
-        blob = await recordAnimatedDeck(slidesCache, (done, total) => note(`Recording the animated video… slide ${done} of ${total}`));
-      } catch { blob = null; }
-    }
-    if (!blob) {
-      setBusy(null, "The animated video couldn't be made in this browser. The slides still share fine: use Share slides together, or Save slides as ZIP and attach the images from the app's own Photo/Video picker.");
-      return;
-    }
-    const ext = blob.type.includes("mp4") ? "mp4" : "webm";
-    const filename = `pixelfed-wrapped-${meta().key}-${state.period === "all" ? "all-time" : state.period}.${ext}`;
-    const file = new File([blob], filename, { type: blob.type });
-    const result = await shareFiles([file]);
-    setBusy(null, result === "downloaded"
-      ? "File sharing isn't available here, so the video was saved to this device instead. Attach the file in Facebook or any other app and it posts as the video itself, no link attached."
-      : "");
+    blob = await encodeDeckVideoMP4(slidesCache, note);
   } catch (err) {
-    if (!(err instanceof DOMException && err.name === "AbortError")) {
-      setBusy(null, "The video share didn't go through. Try again.");
-    } else setBusy(null, "");
+    mp4Err = err;
+    // The failed attempt's encoder instance is torn down before
+    // anything else runs, so its leftover files and memory cannot
+    // poison the recorder fallback or a later retry.
+    await resetFFmpeg();
   }
+  if (!blob) {
+    note("The MP4 encoder didn't work here, so the browser's own recorder is making the video instead…");
+    try {
+      blob = await recordAnimatedDeck(slidesCache, (done, total) => note(`Recording the animated video… slide ${done} of ${total}`));
+    } catch (err) { recErr = err; }
+    if (!blob && !recErr) recErr = new Error("the recorder produced no video");
+  }
+  if (!blob) {
+    const why = [mp4Err ? `MP4 encoder: ${errText(mp4Err)}` : "", recErr ? `recorder: ${errText(recErr)}` : ""].filter(Boolean).join("; ");
+    setBusy(null, `The animated video couldn't be made in this browser${why ? ` (${why})` : ""}. The slides still share fine: use Share slides together, or Save slides as ZIP and attach the images from the app's own Photo/Video picker.`);
+    return;
+  }
+  const ext = blob.type.includes("mp4") ? "mp4" : "webm";
+  const name = `pixelfed-wrapped-${meta().key}-${state.period === "all" ? "all-time" : state.period}.${ext}`;
+  const type = blob.type || (ext === "mp4" ? "video/mp4" : "video/webm");
+  const sizeMB = blob.size / (1024 * 1024);
+  const sizeText = `${sizeMB >= 10 ? sizeMB.toFixed(0) : sizeMB.toFixed(1)} MB`;
+  const probe = new File([blob], name, { type });
+  const canShare = canShareFiles([probe]);
+  state.videoAsset = { blob, name, type, sizeText, canShare };
+  const madeBy = mp4Err ? `Made with the browser's own recorder, because the MP4 encoder failed here (${errText(mp4Err).slice(0, 220)}). ` : "";
+  setBusy(null, canShare
+    ? `${madeBy}Your animated video is ready (${sizeText}). Tap Share video to send it as the video file itself, or Save video to keep it on this device.`
+    : `${madeBy}Your animated video is ready (${sizeText}), but this browser can't share video files from a web page. Tap Save video, then attach the saved file in the app: it posts as the video itself, no link attached.`);
+}
+/* Step 2: share. The File is built synchronously from the stored Blob as
+   the first action of the tap handler, and share() is called before any
+   await, so it runs inside this tap's user activation. */
+function shareReadyVideo() {
+  const va = state.videoAsset;
+  if (!va || state.busy) return;
+  const file = new File([va.blob], va.name, { type: va.type });
+  if (!canShareFiles([file])) {
+    state.shareNote = `This browser can't share video files from a web page. Use Save video instead, then attach the saved file in the app: it posts as the video itself, no link attached.`;
+    renderDeck();
+    return;
+  }
+  navigator.share({ files: [file] }).then(() => {
+    state.shareNote = "";
+    renderDeck();
+  }).catch((err) => {
+    state.shareNote = isAbort(err) ? "Share cancelled." : `The video share didn't go through (${errText(err)}). Try Save video instead, then attach the saved file in the app.`;
+    renderDeck();
+  });
+}
+/* Step 2 (other half): save, also from its own fresh tap. */
+function saveReadyVideo() {
+  const va = state.videoAsset;
+  if (!va || state.busy) return;
+  try {
+    downloadBlob(va.blob, va.name);
+    state.shareNote = `Saved ${va.name} (${va.sizeText}) to this device. Attach the file in Facebook or any other app and it posts as the video itself, no link attached.`;
+  } catch (err) {
+    state.shareNote = `Saving the video didn't go through (${errText(err)}).`;
+  }
+  renderDeck();
 }
 
 /* ---------------------------------- init ---------------------------------- */
+/* Cache-mix guard: browsers that ran an earlier build can hold a stale
+   service worker and caches, and a mix of old and new files breaks the
+   app (the encoder especially). If the stored build marker differs
+   from this build, clear every cache, push the service worker update
+   through, and hard reload once, so the page comes back entirely from
+   the new build. The session flag keeps it to one reload per version. */
+async function versionGuard() {
+  let seen = null;
+  try { seen = localStorage.getItem("pw-build"); } catch { return; }
+  if (seen === BUILD_VERSION) return;
+  try { localStorage.setItem("pw-build", BUILD_VERSION); } catch { /* private mode */ }
+  if (seen === null) return; // first visit ever: nothing stale to clear
+  try {
+    if (sessionStorage.getItem("pw-reloaded") === BUILD_VERSION) return;
+    sessionStorage.setItem("pw-reloaded", BUILD_VERSION);
+  } catch { /* private mode: reload anyway, once per load at most */ }
+  try {
+    if ("caches" in window) {
+      for (const k of await caches.keys()) await caches.delete(k);
+    }
+    if ("serviceWorker" in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg) {
+        await reg.update();
+        const sw = reg.installing || reg.waiting;
+        if (sw && sw.state !== "activated") {
+          await Promise.race([
+            new Promise((r) => sw.addEventListener("statechange", () => { if (sw.state === "activated") r(); })),
+            sleep(3500),
+          ]);
+        }
+      }
+    }
+  } catch { /* fall through to the reload regardless */ }
+  location.reload();
+}
+versionGuard();
+
 window.addEventListener("beforeinstallprompt", (e) => {
   e.preventDefault();
   state.installPrompt = e;
@@ -1050,7 +1451,7 @@ window.addEventListener("beforeinstallprompt", (e) => {
 });
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("sw.js").catch(() => { /* offline support unavailable */ });
+    navigator.serviceWorker.register(`sw.js?v=${BUILD_VERSION}`).catch(() => { /* offline support unavailable */ });
   });
 }
 (function init() {
